@@ -1,3 +1,4 @@
+import re
 import subprocess
 from datetime import datetime
 from typing import Optional
@@ -5,11 +6,21 @@ from typing import Optional
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.screen import Screen
+from rich.text import Text
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, ListItem, ListView, Static
+from textual import work
 
 from ..db import get_session
 from ..models import Host, Setting
+
+
+class PingResult(Message):
+    def __init__(self, host_id: int, status: str) -> None:
+        super().__init__()
+        self.host_id = host_id
+        self.status = status
 
 
 class HostListScreen(Screen):
@@ -28,6 +39,7 @@ class HostListScreen(Screen):
         super().__init__()
         self.hosts: list[Host] = []
         self._all_hosts: list[Host] = []
+        self._status: dict[int, str] = {}
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -45,6 +57,8 @@ class HostListScreen(Screen):
         self.load_hosts()
         self._load_view_mode()
         self._focus_visible_view()
+        self._ping_all_hosts()
+        self.set_interval(2, self._ping_all_hosts)
 
     def _focus_visible_view(self) -> None:
         table = self.query_one("#host-table")
@@ -54,12 +68,46 @@ class HostListScreen(Screen):
         elif cards.display:
             cards.focus()
 
+    def _ping_all_hosts(self) -> None:
+        for host in self.hosts:
+            self._ping_worker(host)
+
+    @work(thread=True)
+    def _ping_worker(self, host: Host) -> None:
+        try:
+            result = subprocess.run(
+                ["ping", "-c", "1", host.ip],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if result.returncode == 0:
+                match = re.search(r"time=(\d+\.?\d*)\s*ms", result.stdout)
+                if match:
+                    status = f"Up({match.group(1)}ms)"
+                else:
+                    status = "Up"
+            else:
+                status = "Down"
+        except (subprocess.TimeoutExpired, Exception):
+            status = "Down"
+        self.post_message(PingResult(host.id, status))
+
+    def on_ping_result(self, event: PingResult) -> None:
+        self._status[event.host_id] = event.status
+        self._update_table()
+        self._update_cards()
+
     def load_hosts(self) -> None:
         with get_session() as session:
             hosts = session.query(Host).order_by(Host.name).all()
         self._all_hosts = list(hosts)
         self.hosts = list(hosts)
         self._update_view()
+        self._ping_all_hosts()
+
+    def action_refresh(self) -> None:
+        self.load_hosts()
 
     def _load_view_mode(self) -> None:
         with get_session() as session:
@@ -81,9 +129,17 @@ class HostListScreen(Screen):
 
     def _update_table(self) -> None:
         table = self.query_one("#host-table")
+        cursor_row = table.cursor_row if table.cursor_row is not None else 0
         table.clear()
-        table.add_columns("Name", "Hostname", "IP", "Port", "Username", "Tags")
+        table.add_columns("Name", "Hostname", "IP", "Port", "Username", "Tags", "Status")
         for host in self.hosts:
+            status = self._status.get(host.id, "")
+            if status.startswith("Up"):
+                status_text = Text(status, style="green")
+            elif status == "Down":
+                status_text = Text(status, style="red")
+            else:
+                status_text = Text(status)
             table.add_row(
                 host.name,
                 host.hostname or "",
@@ -91,9 +147,11 @@ class HostListScreen(Screen):
                 str(host.port),
                 host.username,
                 ", ".join(host.tags or []),
+                status_text,
             )
         if self.hosts:
-            table.move_cursor(row=0, column=0)
+            row = min(cursor_row, len(self.hosts) - 1)
+            table.move_cursor(row=row, column=0)
 
     def _update_cards(self) -> None:
         cards = self.query_one("#host-cards")
@@ -102,12 +160,20 @@ class HostListScreen(Screen):
             note = (host.notes[:80] + "...") if host.notes and len(host.notes) > 80 else (host.notes or "")
             tags = ", ".join(host.tags) if host.tags else ""
             options = ", ".join(host.ssh_options) if host.ssh_options else ""
+            status = self._status.get(host.id, "")
+            if status.startswith("Up"):
+                status_str = f"[green]{status}[/green]"
+            elif status == "Down":
+                status_str = f"[red]{status}[/red]"
+            else:
+                status_str = status
 
             host_str = host.hostname if host.hostname else host.ip
             card = Vertical(
                 Static(f"[bold]{host.name}[/bold]"),
                 Static(f"{host.username}@{host_str}:{host.port}"),
                 Static(f"IP: {host.ip}"),
+                Static(f"Status: {status_str}"),
                 Static(f"Identity: {host.identity_file or '-'}"),
                 Static(f"Jump: {host.jump_host or '-'}"),
                 Static(f"Options: {options or '-'}"),
