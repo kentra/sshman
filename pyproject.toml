@@ -1,0 +1,13 @@
+[project]
+name = "sshmen"
+version = "0.1.0"
+description = "SSH TUI with host management."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "textual>=2.0.0",
+    "sqlalchemy>=2.0.0",
+]
+
+[project.scripts]
+sshmen = "sshmen.app:main"
